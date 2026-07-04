@@ -1,23 +1,35 @@
 #!/usr/bin/env python3
 """
-Convert a plain-text cover letter to a clean A4 PDF, with role/company injection
-and dynamic filenames.
+Convert a plain-text cover letter to a clean A4 PDF, with role/company injection,
+dynamic filenames, and optional TOML settings.
 
-Usage:
+Basic usage:
   python3 text_to_pdf.py cover_letter.txt --role "Backendutvecklare" --company "VX Fiber"
   pbpaste | python3 text_to_pdf.py - --role "Junior Backendutvecklare" --company "Acme AB"
+
+With a settings file:
+  cp coverletter.config.example.toml coverletter.toml
+  python3 text_to_pdf.py cover_letter.txt --company "VX Fiber" --role "Backendutvecklare"
+
+Config lookup:
+  By default, the script looks for one of these files in the current directory:
+    coverletter.toml
+    .coverletter.toml
+    cover_letter.toml
+    .cover_letter.toml
+
+  You can also pass a config explicitly:
+    python3 text_to_pdf.py cover_letter.txt --config ~/coverletter.toml
+
+Precedence:
+  CLI arguments override settings file values.
+  Settings file values override built-in defaults.
 
 Explicit output still works and overrides dynamic filename:
   python3 text_to_pdf.py cover_letter.txt -o cover_letter.pdf
 
 Default dynamic filename:
   Christoffer Isenberg - {date|yy-mm-dd} - {company} Cover Letter.pdf
-
-Custom filename template:
-  python3 text_to_pdf.py cover_letter.txt \
-    --role "Backendutvecklare" \
-    --company "VX Fiber" \
-    --filename-template "{firstname} {lastname} - {date|yy-mm-dd} - {company} Cover Letter.pdf"
 
 Supported text placeholders:
   {role}, {{role}}, [role], [[role]], <role>
@@ -47,6 +59,12 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - for older Python versions
+    tomllib = None  # type: ignore[assignment]
 
 from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.pagesizes import A4
@@ -61,8 +79,46 @@ PLACEHOLDER_PATTERNS = {
 }
 
 DEFAULT_FILENAME_TEMPLATE = "{firstname} {lastname} - {date|yy-mm-dd} - {company} Cover Letter.pdf"
-
 DATE_TOKEN_RE = re.compile(r"\{\s*date(?:\|([^}]+))?\s*\}", re.IGNORECASE)
+DEFAULT_CONFIG_CANDIDATES = (
+    "coverletter.toml",
+    ".coverletter.toml",
+    "cover_letter.toml",
+    ".cover_letter.toml",
+)
+
+BUILTIN_DEFAULTS: dict[str, Any] = {
+    "firstname": "Christoffer",
+    "lastname": "Isenberg",
+    "role": None,
+    "company": None,
+    "title": None,
+    "out_dir": ".",
+    "filename_template": DEFAULT_FILENAME_TEMPLATE,
+    "author": "Christoffer Isenberg",
+    "margin_mm": 25,
+    "font_name": "Helvetica",
+    "font_size": 10.5,
+    "leading": 15.2,
+}
+
+CONFIG_DEFAULT_KEYS = {
+    "firstname",
+    "lastname",
+    "role",
+    "company",
+    "title",
+    "out_dir",
+    "filename_template",
+}
+
+CONFIG_PDF_KEYS = {
+    "author",
+    "margin_mm",
+    "font_name",
+    "font_size",
+    "leading",
+}
 
 
 def read_text(path: str) -> str:
@@ -79,10 +135,137 @@ def normalize_text(text: str) -> str:
     return text.strip()
 
 
+def clean_optional_string(value: Any) -> str | None:
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value if value else None
+
+
+def find_default_config() -> Path | None:
+    for filename in DEFAULT_CONFIG_CANDIDATES:
+        path = Path(filename)
+        if path.is_file():
+            return path
+    return None
+
+
+def read_toml(path: Path) -> dict[str, Any]:
+    if tomllib is None:
+        raise RuntimeError(
+            "TOML settings require Python 3.11+ or the 'tomli' package. "
+            "Either upgrade Python or install tomli."
+        )
+
+    with path.open("rb") as f:
+        loaded = tomllib.load(f)
+
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Config file is not a TOML table: {path}")
+
+    return loaded
+
+
+def load_config_values(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
+
+    data = read_toml(path)
+    values: dict[str, Any] = {}
+
+    # Allow both [defaults] and top-level keys for small personal configs.
+    defaults_section = data.get("defaults", {})
+    if defaults_section is None:
+        defaults_section = {}
+    if not isinstance(defaults_section, dict):
+        raise ValueError("[defaults] must be a TOML table")
+
+    for key in CONFIG_DEFAULT_KEYS:
+        if key in data:
+            values[key] = data[key]
+        if key in defaults_section:
+            values[key] = defaults_section[key]
+
+    pdf_section = data.get("pdf", {})
+    if pdf_section is None:
+        pdf_section = {}
+    if not isinstance(pdf_section, dict):
+        raise ValueError("[pdf] must be a TOML table")
+
+    for key in CONFIG_PDF_KEYS:
+        if key in data:
+            values[key] = data[key]
+        if key in pdf_section:
+            values[key] = pdf_section[key]
+
+    return values
+
+
+def coerce_settings(raw: dict[str, Any]) -> dict[str, Any]:
+    settings = dict(raw)
+
+    for key in ("firstname", "lastname", "out_dir", "filename_template", "font_name", "author"):
+        if key in settings and settings[key] is not None:
+            settings[key] = str(settings[key]).strip()
+
+    for key in ("role", "company", "title"):
+        if key in settings:
+            settings[key] = clean_optional_string(settings[key])
+
+    for key in ("margin_mm", "font_size", "leading"):
+        if key in settings and settings[key] is not None:
+            try:
+                settings[key] = float(settings[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"Config value '{key}' must be a number") from None
+
+    return settings
+
+
+def merge_settings(args: argparse.Namespace) -> dict[str, Any]:
+    config_path: Path | None = None
+
+    if not args.no_config:
+        config_path = Path(args.config).expanduser() if args.config else find_default_config()
+
+    settings = dict(BUILTIN_DEFAULTS)
+
+    if config_path:
+        config_values = coerce_settings(load_config_values(config_path))
+        settings.update(config_values)
+
+    # CLI overrides config, but only when the CLI arg was actually provided.
+    cli_mapping = {
+        "firstname": args.firstname,
+        "lastname": args.lastname,
+        "role": args.role,
+        "company": args.company,
+        "title": args.title,
+        "out_dir": args.out_dir,
+        "filename_template": args.filename_template,
+        "author": args.author,
+        "margin_mm": args.margin_mm,
+        "font_name": args.font_name,
+        "font_size": args.font_size,
+        "leading": args.leading,
+    }
+
+    for key, value in cli_mapping.items():
+        if value is not None:
+            settings[key] = value
+
+    settings = coerce_settings(settings)
+
+    if config_path:
+        settings["_config_path"] = str(config_path)
+
+    return settings
+
+
 def apply_variables(text: str, role: str | None = None, company: str | None = None) -> str:
     """Replace placeholders with provided values.
 
-    If --role is provided but no role placeholder exists, the script tries one
+    If a role is provided but no role placeholder exists, the script tries one
     conservative Swedish fallback replacement:
       "tjänsten som utvecklare" -> "tjänsten som <role>"
     This keeps old generic cover letters useful without forcing a rewrite.
@@ -115,13 +298,13 @@ def apply_variables(text: str, role: str | None = None, company: str | None = No
 
     if replacements["role"] and role_replacements == 0:
         print(
-            "Warning: --role was provided, but no {role} placeholder or generic Swedish role phrase was found.",
+            "Warning: role was provided, but no {role} placeholder or generic Swedish role phrase was found.",
             file=sys.stderr,
         )
 
     if replacements["company"] and company_replacements == 0:
         print(
-            "Warning: --company was provided, but no {company} placeholder was found.",
+            "Warning: company was provided, but no {company} placeholder was found.",
             file=sys.stderr,
         )
 
@@ -139,26 +322,28 @@ def block_to_paragraph_html(block: str) -> str:
     return "<br/>".join(html.escape(line) for line in lines if line)
 
 
-def build_pdf(text: str, output: str, title: str | None = None) -> None:
-    # 25 mm margins give a centered, readable text column on A4.
+def build_pdf(text: str, output: str, settings: dict[str, Any]) -> None:
+    margin = float(settings["margin_mm"]) * mm
+    title = settings.get("title")
+
     doc = SimpleDocTemplate(
         output,
         pagesize=A4,
-        leftMargin=25 * mm,
-        rightMargin=25 * mm,
-        topMargin=25 * mm,
-        bottomMargin=25 * mm,
+        leftMargin=margin,
+        rightMargin=margin,
+        topMargin=margin,
+        bottomMargin=margin,
         title=title or "Cover letter",
-        author="Christoffer Isenberg",
+        author=settings.get("author") or "",
     )
 
     styles = getSampleStyleSheet()
     body = ParagraphStyle(
         "Body",
         parent=styles["BodyText"],
-        fontName="Helvetica",
-        fontSize=10.5,
-        leading=15.2,
+        fontName=settings["font_name"],
+        fontSize=float(settings["font_size"]),
+        leading=float(settings["leading"]),
         alignment=TA_LEFT,
         spaceAfter=0,
     )
@@ -248,40 +433,50 @@ def render_filename_template(
     return sanitize_filename(filename)
 
 
-def resolve_output_path(args: argparse.Namespace) -> Path:
+def resolve_output_path(args: argparse.Namespace, settings: dict[str, Any]) -> Path:
     if args.output:
         return Path(args.output)
 
     filename = render_filename_template(
-        args.filename_template,
-        firstname=args.firstname,
-        lastname=args.lastname,
-        role=args.role,
-        company=args.company,
+        settings["filename_template"],
+        firstname=settings["firstname"],
+        lastname=settings["lastname"],
+        role=settings.get("role"),
+        company=settings.get("company"),
     )
-    return Path(args.out_dir) / filename
+    return Path(settings["out_dir"]) / filename
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Convert a plain-text cover letter to PDF.")
     parser.add_argument("input", help="Input .txt file, or '-' to read from stdin")
     parser.add_argument("-o", "--output", default=None, help="Output PDF path. Overrides dynamic filename generation.")
-    parser.add_argument("--out-dir", default=".", help="Directory for dynamically generated PDFs. Default: current directory")
-    parser.add_argument("--filename-template", default=DEFAULT_FILENAME_TEMPLATE, help="Dynamic filename template")
-    parser.add_argument("--firstname", default="Christoffer", help="First name for filename templates")
-    parser.add_argument("--lastname", default="Isenberg", help="Last name for filename templates")
+    parser.add_argument("--config", default=None, help="Path to a TOML settings file")
+    parser.add_argument("--no-config", action="store_true", help="Do not load any settings file")
+    parser.add_argument("--out-dir", default=None, help="Directory for dynamically generated PDFs")
+    parser.add_argument("--filename-template", default=None, help="Dynamic filename template")
+    parser.add_argument("--firstname", default=None, help="First name for filename templates")
+    parser.add_argument("--lastname", default=None, help="Last name for filename templates")
     parser.add_argument("--title", default=None, help="Optional printed title. Omit for no visible title.")
     parser.add_argument("--role", default=None, help="Role to inject into {role} placeholders, e.g. 'Backendutvecklare'")
     parser.add_argument("--company", default=None, help="Company to inject into {company} placeholders, e.g. 'VX Fiber'")
+    parser.add_argument("--author", default=None, help="PDF metadata author")
+    parser.add_argument("--margin-mm", type=float, default=None, help="A4 page margin in millimetres")
+    parser.add_argument("--font-name", default=None, help="ReportLab font name, e.g. Helvetica")
+    parser.add_argument("--font-size", type=float, default=None, help="Body font size")
+    parser.add_argument("--leading", type=float, default=None, help="Line height / leading")
     args = parser.parse_args()
 
-    output_path = resolve_output_path(args)
+    settings = merge_settings(args)
+    output_path = resolve_output_path(args, settings)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     text = normalize_text(read_text(args.input))
-    text = apply_variables(text, role=args.role, company=args.company)
-    build_pdf(text, str(output_path), args.title)
+    text = apply_variables(text, role=settings.get("role"), company=settings.get("company"))
+    build_pdf(text, str(output_path), settings)
 
+    if settings.get("_config_path"):
+        print(f"Using config: {settings['_config_path']}")
     print(f"Created: {output_path}")
 
 

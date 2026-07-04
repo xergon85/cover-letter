@@ -1,0 +1,22 @@
+# Copy this file to coverletter.toml or .coverletter.toml and edit the values.
+# Recommended for GitHub:
+# - Commit this example file.
+# - Add your personal coverletter.toml to .gitignore.
+
+[defaults]
+firstname = "YourFirstName"
+lastname = "YourLastName"
+out_dir = "generated"
+filename_template = "{firstname} {lastname} - {date|yy-mm-dd} - {company} Cover Letter.pdf"
+
+# Optional defaults. Leave these commented out if you prefer passing them per application.
+# role = "Backendutvecklare"
+# company = "Example AB"
+# title = ""
+
+[pdf]
+author = "Your Name"
+margin_mm = 25
+font_name = "Helvetica"
+font_size = 10.5
+leading = 15.2
